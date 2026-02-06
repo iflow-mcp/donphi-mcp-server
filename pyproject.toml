@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iflow-mcp_donphi-document-server"
+version = "0.1.0"
+description = "MCP Server for document processing and retrieval"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.2.0",
+    "openai>=1.0.0",
+    "anthropic>=0.5.0",
+    "python-dotenv>=1.0.0",
+    "chromadb>=0.4.0",
+    "sentence-transformers>=2.2.0",
+    "numpy>=1.20.0",
+]
+
+[project.scripts]
+iflow-mcp_donphi-document-server = "iflow_mcp_donphi_document_server.server:main"
+
+[tool.setuptools]
+packages = ["iflow_mcp_donphi_document_server", "iflow_mcp_donphi_document_server.utils"]
+
+[tool.setuptools.package-data]
+"*" = ["*.txt", "*.json", "*.md"]

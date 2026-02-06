@@ -21,9 +21,6 @@ except ImportError:
 
 from utils.vector_db import VectorDatabaseReader
 
-# Load environment variables
-dotenv.load_dotenv()
-
 class ServerConfig:
     """
     Configuration for the MCP server.
@@ -106,71 +103,21 @@ def load_custom_embedding_function(module_path: str, function_name: str) -> Opti
         print(f"Error loading custom embedding function: {e}")
         return None
 
-# Initialize FastMCP server
-mcp = FastMCP("mcp-server")
-
-# Load configuration
-config_path = os.environ.get("CONFIG_PATH", "/config/server_config.json")
-config = ServerConfig(config_path)
-
-# Initialize vector database reader
-vector_db = VectorDatabaseReader(config.db_path)
-
-# Initialize OpenAI client
-openai_client = None
-if config.openai_api_key and config.embedding_model.startswith("text-embedding-"):
-    openai_client = OpenAI(api_key=config.openai_api_key)
-
-# Initialize Anthropic client if API key is available
-claude_client = None
-if config.use_anthropic and config.anthropic_api_key:
-    claude_client = anthropic.Anthropic(api_key=config.anthropic_api_key)
-
-# Load custom embedding function if specified
-custom_embedding_function = None
-if config.custom_embedding_module and config.custom_embedding_function:
-    custom_embedding_function = load_custom_embedding_function(
-        config.custom_embedding_module,
-        config.custom_embedding_function
-    )
-    if custom_embedding_function:
-        print(f"Using custom embedding function {config.custom_embedding_function} from {config.custom_embedding_module}")
-    else:
-        print(f"Failed to load custom embedding function. Falling back to OpenAI or Hugging Face.")
-
-# Initialize Hugging Face model if needed
-hf_model = None
-if config.embedding_model.startswith("sentence-transformers/") or \
-   config.embedding_model.startswith("BAAI/") or \
-   config.embedding_model.startswith("Snowflake/") or \
-   "/" in config.embedding_model:
-    if not HUGGINGFACE_AVAILABLE:
-        print("ERROR: sentence-transformers package not installed. Run: pip install sentence-transformers")
-        sys.exit(1)
-    try:
-        print(f"Loading Hugging Face model {config.embedding_model}...")
-        # For snowflake model, we need to specify the specific variant
-        model_name = config.embedding_model
-        if "snowflake-arctic-embed" in model_name and not model_name.endswith("-m"):
-            model_name = model_name + "-m"  # Use the medium variant by default
-            
-        hf_model = SentenceTransformer(model_name)
-        print(f"Successfully loaded {model_name}")
-    except Exception as e:
-        print(f"Error loading Hugging Face model: {e}")
-        sys.exit(1)
-
-# Get the model that was used for indexing
-def get_stored_embedding_model():
+def get_stored_embedding_model(vector_db, config, db_path):
     """
     Determine which embedding model was used to create the database.
     
+    Args:
+        vector_db: Vector database reader instance
+        config: Server configuration
+        db_path: Path to the database
+        
     Returns:
         The embedding model name, or None if it couldn't be determined
     """
     try:
         # Check if the database exists
-        if not os.path.exists(os.path.join(config.db_path, "chroma.sqlite3")):
+        if not os.path.exists(os.path.join(db_path, "chroma.sqlite3")):
             print("WARNING: Vector database not found. You need to run the pipeline first.")
             return None
             
@@ -202,43 +149,16 @@ def get_stored_embedding_model():
     
     return None
 
-# Try to detect the embedding model used in the database
-stored_model = get_stored_embedding_model()
-if stored_model:
-    if stored_model != config.embedding_model:
-        print(f"WARNING: Database was created with '{stored_model}' but current setting is '{config.embedding_model}'")
-        print(f"Switching to '{stored_model}' for compatibility")
-        config.embedding_model = stored_model
-        
-        # Re-initialize clients if needed
-        if config.embedding_model.startswith("text-embedding-") and not openai_client and config.openai_api_key:
-            openai_client = OpenAI(api_key=config.openai_api_key)
-        elif (config.embedding_model.startswith("sentence-transformers/") or 
-             config.embedding_model.startswith("BAAI/") or 
-             config.embedding_model.startswith("Snowflake/") or
-             "/" in config.embedding_model) and not hf_model:
-            if not HUGGINGFACE_AVAILABLE:
-                print("ERROR: sentence-transformers package not installed. Run: pip install sentence-transformers")
-                sys.exit(1)
-            try:
-                print(f"Loading Hugging Face model {config.embedding_model}...")
-                # For snowflake model, we need to specify the specific variant
-                model_name = config.embedding_model
-                if "snowflake-arctic-embed" in model_name and not model_name.endswith("-m"):
-                    model_name = model_name + "-m"  # Use the medium variant by default
-                
-                hf_model = SentenceTransformer(model_name)
-                print(f"Successfully loaded {model_name}")
-            except Exception as e:
-                print(f"Error loading Hugging Face model: {e}")
-                sys.exit(1)
-
-async def generate_embedding(text: str) -> List[float]:
+async def generate_embedding(text: str, config, hf_model, openai_client, custom_embedding_function) -> List[float]:
     """
     Generate an embedding for a text.
     
     Args:
         text: Text to embed
+        config: Server configuration
+        hf_model: Hugging Face model instance
+        openai_client: OpenAI client instance
+        custom_embedding_function: Custom embedding function
         
     Returns:
         Embedding vector
@@ -264,19 +184,26 @@ async def generate_embedding(text: str) -> List[float]:
     else:
         raise ValueError("No embedding method available. Please provide an OpenAI API key or install sentence-transformers.")
 
-async def process_query(query: str) -> str:
+async def process_query(query: str, vector_db, config, claude_client, generate_embedding_func, hf_model, openai_client, custom_embedding_function) -> str:
     """
     Process a query using the general query processing loop.
     
     Args:
         query: The user's query
+        vector_db: Vector database reader instance
+        config: Server configuration
+        claude_client: Anthropic client instance
+        generate_embedding_func: Function to generate embeddings
+        hf_model: Hugging Face model instance
+        openai_client: OpenAI client instance
+        custom_embedding_function: Custom embedding function
         
     Returns:
         A comprehensive response
     """
     try:
         # Generate embedding for query
-        query_embedding = await generate_embedding(query)
+        query_embedding = await generate_embedding_func(query, config, hf_model, openai_client, custom_embedding_function)
         
         # Search for relevant documents
         results = vector_db.search(
@@ -312,73 +239,180 @@ async def process_query(query: str) -> str:
     except Exception as e:
         return f"Error processing query: {str(e)}"
 
-@mcp.tool()
-async def read_md_files(file_path: str = None) -> str:
-    """
-    Read and process files.
+def main():
+    """Main entry point for the MCP server."""
+    # Load environment variables
+    dotenv.load_dotenv()
     
-    Args:
-        file_path: Optional path to a specific file or directory
+    # Initialize FastMCP server
+    mcp = FastMCP("mcp-server")
+    
+    # Load configuration
+    config_path = os.environ.get("CONFIG_PATH", "/config/server_config.json")
+    # Create config directory if it doesn't exist
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    # Create default config file if it doesn't exist
+    if not os.path.exists(config_path):
+        with open(config_path, 'w') as f:
+            json.dump({
+                "db_path": "/db",
+                "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+                "claude_model": "claude-3-7-sonnet-20240307",
+                "max_results": 10,
+                "transport": "stdio",
+                "use_anthropic": False
+            }, f)
+    
+    config = ServerConfig(config_path)
+    
+    # Create db directory if it doesn't exist
+    os.makedirs(config.db_path, exist_ok=True)
+    
+    # Initialize vector database reader
+    vector_db = VectorDatabaseReader(config.db_path)
+    
+    # Initialize OpenAI client
+    openai_client = None
+    if config.openai_api_key and config.embedding_model.startswith("text-embedding-"):
+        openai_client = OpenAI(api_key=config.openai_api_key)
+    
+    # Initialize Anthropic client if API key is available
+    claude_client = None
+    if config.use_anthropic and config.anthropic_api_key:
+        claude_client = anthropic.Anthropic(api_key=config.anthropic_api_key)
+    
+    # Load custom embedding function if specified
+    custom_embedding_function = None
+    if config.custom_embedding_module and config.custom_embedding_function:
+        custom_embedding_function = load_custom_embedding_function(
+            config.custom_embedding_module,
+            config.custom_embedding_function
+        )
+        if custom_embedding_function:
+            print(f"Using custom embedding function {config.custom_embedding_function} from {config.custom_embedding_module}")
+        else:
+            print(f"Failed to load custom embedding function. Falling back to OpenAI or Hugging Face.")
+    
+    # Initialize Hugging Face model if needed
+    hf_model = None
+    if config.embedding_model.startswith("sentence-transformers/") or \
+       config.embedding_model.startswith("BAAI/") or \
+       config.embedding_model.startswith("Snowflake/") or \
+       "/" in config.embedding_model:
+        if not HUGGINGFACE_AVAILABLE:
+            print("ERROR: sentence-transformers package not installed. Run: pip install sentence-transformers")
+            sys.exit(1)
+        try:
+            print(f"Loading Hugging Face model {config.embedding_model}...")
+            # For snowflake model, we need to specify the specific variant
+            model_name = config.embedding_model
+            if "snowflake-arctic-embed" in model_name and not model_name.endswith("-m"):
+                model_name = model_name + "-m"  # Use the medium variant by default
+                
+            hf_model = SentenceTransformer(model_name)
+            print(f"Successfully loaded {model_name}")
+        except Exception as e:
+            print(f"Error loading Hugging Face model: {e}")
+            sys.exit(1)
+    
+    # Try to detect the embedding model used in the database
+    stored_model = get_stored_embedding_model(vector_db, config, config.db_path)
+    if stored_model:
+        if stored_model != config.embedding_model:
+            print(f"WARNING: Database was created with '{stored_model}' but current setting is '{config.embedding_model}'")
+            print(f"Switching to '{stored_model}' for compatibility")
+            config.embedding_model = stored_model
+            
+            # Re-initialize clients if needed
+            if config.embedding_model.startswith("text-embedding-") and not openai_client and config.openai_api_key:
+                openai_client = OpenAI(api_key=config.openai_api_key)
+            elif (config.embedding_model.startswith("sentence-transformers/") or 
+                 config.embedding_model.startswith("BAAI/") or 
+                 config.embedding_model.startswith("Snowflake/") or
+                 "/" in config.embedding_model) and not hf_model:
+                if not HUGGINGFACE_AVAILABLE:
+                    print("ERROR: sentence-transformers package not installed. Run: pip install sentence-transformers")
+                    sys.exit(1)
+                try:
+                    print(f"Loading Hugging Face model {config.embedding_model}...")
+                    # For snowflake model, we need to specify the specific variant
+                    model_name = config.embedding_model
+                    if "snowflake-arctic-embed" in model_name and not model_name.endswith("-m"):
+                        model_name = model_name + "-m"  # Use the medium variant by default
+                    
+                    hf_model = SentenceTransformer(model_name)
+                    print(f"Successfully loaded {model_name}")
+                except Exception as e:
+                    print(f"Error loading Hugging Face model: {e}")
+                    sys.exit(1)
+    
+    # Define MCP tools
+    @mcp.tool()
+    async def read_md_files(file_path: str = None) -> str:
+        """
+        Read and process files.
         
-    Returns:
-        Information about the processed files
-    """
-    query = f"Provide information about the files"
-    if file_path:
-        query += f" in {file_path}"
-    return await process_query(query)
-
-@mcp.tool()
-async def search_content(query: str) -> str:
-    """
-    Search across processed content.
+        Args:
+            file_path: Optional path to a specific file or directory
+            
+        Returns:
+            Information about the processed files
+        """
+        query = f"Provide information about the files"
+        if file_path:
+            query += f" in {file_path}"
+        return await process_query(query, vector_db, config, claude_client, generate_embedding, hf_model, openai_client, custom_embedding_function)
     
-    Args:
-        query: The search query
+    @mcp.tool()
+    async def search_content(query: str) -> str:
+        """
+        Search across processed content.
         
-    Returns:
-        Search results
-    """
-    return await process_query(f"Search for: {query}")
-
-@mcp.tool()
-async def get_context(query: str, window_size: int = 3) -> str:
-    """
-    Retrieve contextual information.
+        Args:
+            query: The search query
+            
+        Returns:
+            Search results
+        """
+        return await process_query(f"Search for: {query}", vector_db, config, claude_client, generate_embedding, hf_model, openai_client, custom_embedding_function)
     
-    Args:
-        query: The context query
-        window_size: Number of context items to retrieve
+    @mcp.tool()
+    async def get_context(query: str, window_size: int = 3) -> str:
+        """
+        Retrieve contextual information.
         
-    Returns:
-        Contextual information
-    """
-    return await process_query(f"Provide context about: {query}")
-
-@mcp.tool()
-async def project_structure() -> str:
-    """
-    Provide information about the project structure.
+        Args:
+            query: The context query
+            window_size: Number of context items to retrieve
+            
+        Returns:
+            Contextual information
+        """
+        return await process_query(f"Provide context about: {query}", vector_db, config, claude_client, generate_embedding, hf_model, openai_client, custom_embedding_function)
     
-    Returns:
-        Project structure information
-    """
-    return await process_query("Describe the structure of the project")
-
-@mcp.tool()
-async def suggest_implementation(description: str) -> str:
-    """
-    Generate implementation suggestions.
-    
-    Args:
-        description: Description of what to implement
+    @mcp.tool()
+    async def project_structure() -> str:
+        """
+        Provide information about the project structure.
         
-    Returns:
-        Implementation suggestions
-    """
-    return await process_query(f"Suggest an implementation for: {description}")
-
-if __name__ == "__main__":
+        Returns:
+            Project structure information
+        """
+        return await process_query("Describe the structure of the project", vector_db, config, claude_client, generate_embedding, hf_model, openai_client, custom_embedding_function)
+    
+    @mcp.tool()
+    async def suggest_implementation(description: str) -> str:
+        """
+        Generate implementation suggestions.
+        
+        Args:
+            description: Description of what to implement
+            
+        Returns:
+            Implementation suggestions
+        """
+        return await process_query(f"Suggest an implementation for: {description}", vector_db, config, claude_client, generate_embedding, hf_model, openai_client, custom_embedding_function)
+    
     print(f"Starting MCP Server with configuration:")
     print(f"  Transport: {config.transport}")
     print(f"  DB path: {config.db_path}")
@@ -428,3 +462,6 @@ if __name__ == "__main__":
     
     # Initialize and run the server
     mcp.run(transport=config.transport)
+
+if __name__ == "__main__":
+    main()

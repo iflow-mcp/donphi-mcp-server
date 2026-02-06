@@ -1,0 +1,1 @@
+{"db_path": "/app/auto-mcp-upload/data/3645/test_db", "embedding_model": "sentence-transformers/all-MiniLM-L6-v2", "claude_model": "claude-3-7-sonnet-20240307", "max_results": 10, "transport": "stdio", "use_anthropic": false}
